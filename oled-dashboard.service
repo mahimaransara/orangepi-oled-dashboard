@@ -1,0 +1,12 @@
+# Example unit (adjust paths for your board)
+[Unit]
+Description=OLED status dashboard (SSD1306)
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/oled_dashboard.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
