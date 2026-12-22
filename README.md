@@ -10,6 +10,8 @@ Pages rotate every 5 s with slide transitions, and an **ALERT** page takes over 
 | SYSTEM | CPU load per core, temperature, RAM, swap |
 | STORAGE | eMMC + NVMe usage |
 | SERVICES (2 pages) | 16 services checked by TCP port, systemd unit or Docker container (NAS/SMB, Nextcloud, Immich, Jellyfin, OMV, Vaultwarden, SearXNG, AdGuard, Uptime Kuma, Scrutiny, Tailscale ...) |
+| LAB 24H | Gitea, Grafana, Prometheus, Suricata, Cowrie state + IDS alerts and honeypot sessions of the last 24 h |
+| TOOLS | CyberChef, NetAlertX, BentoPDF, ConvertX, Excalidraw, linkding state |
 | NETWORK | Wi-Fi network, Tailscale state, live up/down speed graph |
 | CLOUD | public link status, NVMe health from Scrutiny, age of the last backup |
 | NPU AI | animated neural-net graphic + stats from the NPU photo tagger |

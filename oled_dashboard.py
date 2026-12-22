@@ -43,16 +43,22 @@ FPS_IDLE, FPS_ANIM = 6, 16
 SERVICES = [("SMB", "port", 445), ("Nextcloud", "port", 8085), ("Immich", "port", 2283),
             ("Jellyfin", "port", 8096), ("OMV", "port", 80), ("Vault", "port", 8086),
             ("Search", "port", 8087), ("AdGuard", "port", 8080), ("Kuma", "port", 3001),
-            ("OpenClaw", "port", 18789),
-            ("Tailscale", "unit", "tailscaled"), ("SSH", "port", 22), ("TG bot", "unit", "opi-bot"),
+            ("Joplin", "port", 8085),
+            ("Tailscale", "unit", "tailscaled"), ("SSH", "unit", "ssh"), ("TG bot", "unit", "opi-bot"),
             ("Dash", "port", 8088), ("Scrutiny", "port", 8089),
             ("Immich ML", "ctr", "immich_machine_learning")]
 SVC_PER_PAGE = 10
+# lab apps: own LAB page. Cowrie is checked by container, never by port (a probe would be logged as an attack)
+LAB = [("Gitea", "port", 3000), ("Grafana", "port", 3002), ("Prometheus", "ctr", "prometheus"),
+       ("Suricata", "ctr", "suricata"), ("Cowrie", "ctr", "cowrie")]
+# security / design / study tools: own TOOLS page
+TOOLS = [("CyberChef", "port", 8090), ("NetAlertX", "port", 20211), ("BentoPDF", "port", 8091),
+         ("ConvertX", "port", 8092), ("Excalidraw", "port", 8093), ("linkding", "port", 8094)]
 TEMP_WARN, NVME_TEMP_WARN, DISK_WARN, RAM_WARN = 75, 70, 90, 90
 BACKUP_WARN_H = 36
 IGNORE_IF = ("lo", "tailscale", "docker", "veth", "br-")
 ENV_FILE = "/etc/oled-dashboard.env"
-NV = "/srv/dev-disk-by-uuid-cb678e8e-5e01-420b-b419-3e00c23d8ae9"
+NV = "/srv/dev-disk-by-uuid-<nvme-uuid>"
 EXPORT_MARK = NV + "/backup/export/LAST-EXPORT.txt"
 NPU_DB = "/var/lib/npu-tagger/tags.db"
 SCRUTINY = "http://127.0.0.1:8089/api/summary"
@@ -97,10 +103,35 @@ def ease_back(p):
 
 
 # ============================================================ drawing helpers
+_TXT_CACHE = {}
+
+
+def _txt_entry(s, f):
+    """Render a string once into a 1-bit mask (cached): PIL text drawing is the slow part."""
+    key = (s, f)
+    e = _TXT_CACHE.get(key)
+    if e is None:
+        if len(_TXT_CACHE) > 800:                # dynamic strings (numbers, clock) -> keep it bounded
+            _TXT_CACHE.clear()
+        w = f.getlength(s)
+        try:
+            l, t, r, b = f.getbbox(s, anchor="ls")
+            m = Image.new("1", (max(r - l, 1), max(b - t, 1)), 0)
+            ImageDraw.Draw(m).text((-l, -t), s, font=f, fill=1, anchor="ls")
+            e = (w, m, l, t)
+        except Exception:                        # bitmap fallback font etc. -> draw directly
+            e = (w, None, 0, 0)
+        _TXT_CACHE[key] = e
+    return e
+
+
 def txt(d, x, y, s, f=F9, a="l"):
     """Text with its baseline at y.  a = l / m / r (alignment around x). Returns width."""
-    w = d.textlength(s, font=f)
+    w, m, l, t = _txt_entry(s, f)
     x = x - w if a == "r" else x - w / 2 if a == "m" else x
+    if m is not None:
+        d.bitmap((round(x) + l, y + t), m, fill=1)
+        return w
     try:
         d.text((round(x), y), s, font=f, fill=1, anchor="ls")
     except ValueError:                       # bitmap fallback font has no anchors
@@ -237,7 +268,7 @@ def services():
     dk = DATA.get("docker")
     running = set(dk["names"]) if dk else None
     out = {}
-    for n, k, t in SERVICES:
+    for n, k, t in SERVICES + LAB + TOOLS:
         if k == "port":
             out[n] = port_up(t)
         elif k == "unit":
@@ -420,6 +451,20 @@ def npu():
     return res
 
 
+def lab_stats():
+    """IDS alerts and honeypot sessions of the last 24 h, from the lab's own Prometheus exporter."""
+    ip = run("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", "seclab-exporter").split()
+    if not ip:
+        return None
+    with urllib.request.urlopen(f"http://{ip[0]}:9101/metrics", timeout=15) as r:
+        text = r.read().decode()
+
+    def total(metric):
+        return sum(int(float(l.rsplit(" ", 1)[1])) for l in text.splitlines()
+                   if l.startswith(metric + "{") and 'window="24h"' in l)
+    return {"ids": total("seclab_ids_alerts"), "pot": total("seclab_honeypot_sessions")}
+
+
 # key, refresh seconds, function, value if it fails  (docker before svc: svc uses container names)
 TASKS = [("docker", 30, docker, None), ("svc", 5, services, None), ("failed", 15, failed_units, []),
          ("errs", 60, error_count, 0), ("ts", 15, tailscale, None),
@@ -429,7 +474,8 @@ TASKS = [("docker", 30, docker, None), ("svc", 5, services, None), ("failed", 15
          ("fw", 60, firewall, None), ("sshmode", 120, ssh_mode, None),
          ("sshfail", 120, ssh_failed, None), ("adg", 60, adguard, None),
          ("funnel", 60, funnel, None), ("health", 300, nvme_health, None),
-         ("bkp", 300, backup_age, None), ("npu", 60, npu, None)]
+         ("bkp", 300, backup_age, None), ("npu", 60, npu, None),
+         ("lab", 300, lab_stats, None)]
 DATA = {k: default for k, _, _, default in TASKS}
 READY = threading.Event()
 
@@ -664,8 +710,8 @@ def page_storage(c):
         txt(d, 124, 43, f"{x['nvt']:.0f}°C", F9, "r")
 
 
-def make_services_page(part):
-    items = SERVICES[part * SVC_PER_PAGE:(part + 1) * SVC_PER_PAGE]
+def make_services_page(part, source=SERVICES):
+    items = source[part * SVC_PER_PAGE:(part + 1) * SVC_PER_PAGE]
 
     def page(c):
         d = c.d
@@ -695,6 +741,9 @@ def make_services_page(part):
         return f"{sum(1 for n in names if svc.get(n))}/{len(names)}"
 
     return page, right
+
+
+page_tools, right_tools = make_services_page(0, TOOLS)
 
 
 def page_network(c):
@@ -872,6 +921,33 @@ def page_apps(c):
               short[:12], f"{mem_short(used)}/{mem_short(lim)}")
 
 
+def page_lab(c):
+    d, svc = c.d, c.x["svc"]
+    for i, (name, _, _) in enumerate(LAB):
+        y, age = (7, 16, 24, 33, 41)[i], c.tp - 0.07 * i
+        if age < 0:
+            continue
+        up = None if svc is None else svc.get(name)
+        r, cy = 2.4 * ease_back(age / 0.3), y - 3
+        if up is None:
+            d.point((6, cy), fill=1)
+        else:
+            solid = up or int(c.t * 2) % 2
+            d.ellipse((6 - r, cy - r, 6 + r, cy + r), fill=1 if solid else None, outline=1)
+        txt(d, 13, y, name)
+    for yy in range(2, 44, 2):
+        d.point((74, yy), fill=1)
+    lab, g = c.x["lab"], c.grow(0.2, 0.7)
+    for i, (label, key) in enumerate((("ALERTS", "ids"), ("TRAPPED", "pot"))):
+        txt(d, 79, 7 + i * 23, label)
+        n = None if lab is None else round(lab[key] * g)
+        txt(d, 79, 20 + i * 23, "-" if n is None else str(n) if n < 10000 else f"{n / 1000:.0f}k", F14B)
+
+
+def right_lab(x):
+    return None if not x["svc"] else f"{sum(1 for n, _, _ in LAB if x['svc'].get(n))}/{len(LAB)}"
+
+
 def page_alert(c):
     d, iss = c.d, c.sc.issues
     if not iss:
@@ -902,10 +978,12 @@ PAGES = {
     "activity": ("ACTIVITY", page_activity, None),
     "security": ("SECURITY", page_security, None),
     "apps": ("DOCKER", page_apps, None),
+    "lab": ("LAB 24H", page_lab, right_lab),
+    "tools": ("TOOLS", page_tools, right_tools),
     "alert": ("ALERT", page_alert, None),
 }
 ROTATION = ["home", "system", "storage", "services", "services2", "network", "cloud", "npu",
-            "activity", "security", "apps"]
+            "activity", "security", "lab", "tools", "apps"]
 
 
 # ================================================================== scene
@@ -1057,10 +1135,31 @@ class Scene:
 
 
 # ==================================================================== main
+def fast_display(dev):
+    """luma's display() loops over all 8192 pixels in Python (~9 ms/frame). Same bytes via PIL transpose."""
+    if getattr(dev, "rotate", 0) != 0 or dev.size != (128, 64) or dev._pages != 8:
+        return dev                                       # unusual setup: keep luma's own method
+    cmd = (dev._const.COLUMNADDR, dev._colstart, dev._colend - 1,
+           dev._const.PAGEADDR, 0x00, dev._pages - 1)
+    flip, trans = Image.Transpose.FLIP_TOP_BOTTOM, Image.Transpose.TRANSPOSE
+
+    def display(image):
+        assert image.mode == dev.mode and image.size == dev.size
+        dev.command(*cmd)
+        raw = image.transpose(flip).transpose(trans).tobytes()   # 8 bytes per column, bottom page first
+        buf = bytearray(1024)
+        for pg in range(8):
+            buf[pg * 128:(pg + 1) * 128] = raw[7 - pg::8]
+        dev.data(list(buf))
+
+    dev.display = display
+    return dev
+
+
 def connect():
     from luma.core.interface.serial import i2c
     from luma.oled.device import ssd1306
-    return ssd1306(i2c(port=I2C_PORT, address=OLED_ADDR))
+    return fast_display(ssd1306(i2c(port=I2C_PORT, address=OLED_ADDR)))
 
 
 def selftest():
@@ -1088,6 +1187,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     scene, dev, x, last_collect = Scene(time.monotonic()), None, None, 0.0
     next_t = time.monotonic()
+    last_fb, last_disp = None, 0.0
     try:
         while True:
             try:
@@ -1097,13 +1197,17 @@ def main():
                 t = time.monotonic()
                 if x is None or t - last_collect >= 1.0:
                     x, last_collect = collect(), t
-                dev.display(scene.render(t, x))
+                img = scene.render(t, x)
+                fb = img.tobytes()
+                if fb != last_fb or t - last_disp >= 5.0:     # skip identical frames (I2C + luma cost)
+                    dev.display(img)
+                    last_fb, last_disp = fb, t
             except (SystemExit, KeyboardInterrupt):
                 raise
             except Exception as e:                      # OLED glitch -> reconnect
                 print("oled error:", e, flush=True)
                 traceback.print_exc()
-                dev = None
+                dev, last_fb = None, None
                 time.sleep(3)
                 next_t = time.monotonic()
                 continue
