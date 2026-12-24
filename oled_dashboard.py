@@ -56,10 +56,12 @@ TOOLS = [("CyberChef", "port", 8090), ("NetAlertX", "port", 20211), ("BentoPDF",
          ("ConvertX", "port", 8092), ("Excalidraw", "port", 8093), ("linkding", "port", 8094)]
 TEMP_WARN, NVME_TEMP_WARN, DISK_WARN, RAM_WARN = 75, 70, 90, 90
 BACKUP_WARN_H = 36
+SYSTEM_WARN_D = 8          # the eMMC system backup is weekly
 IGNORE_IF = ("lo", "tailscale", "docker", "veth", "br-")
 ENV_FILE = "/etc/oled-dashboard.env"
 NV = "/srv/dev-disk-by-uuid-<nvme-uuid>"
 EXPORT_MARK = NV + "/backup/export/LAST-EXPORT.txt"
+SYSTEM_TAR = NV + "/backup/export/system.tar.zst"
 NPU_DB = "/var/lib/npu-tagger/tags.db"
 SCRUTINY = "http://127.0.0.1:8089/api/summary"
 
@@ -354,21 +356,36 @@ def internet():
         return {"ms": None}
 
 
+def docker_mem(cid, total):
+    """(used, limit) in bytes from the kernel's cgroup files. Same numbers as `docker stats`, almost no CPU."""
+    d = f"/sys/fs/cgroup/system.slice/docker-{cid}.scope/"
+    with open(d + "memory.current") as f:
+        used = int(f.read())
+    with open(d + "memory.stat") as f:
+        cache = next((int(l.split()[1]) for l in f if l.startswith("inactive_file ")), 0)
+    with open(d + "memory.max") as f:
+        lim = f.read().strip()
+    return max(0, used - cache), total if lim == "max" else int(lim)
+
+
 def docker():
     if not shutil.which("docker"):
         return None
-    rows = [l.split("|", 1) for l in
-            run("docker", "ps", "-a", "--format", "{{.Names}}|{{.Status}}", timeout=8).splitlines()
-            if "|" in l]
+    full = [l.split("|", 2) for l in
+            run("docker", "ps", "-a", "--no-trunc", "--format", "{{.ID}}|{{.Names}}|{{.Status}}", timeout=8).splitlines()
+            if l.count("|") >= 2]
+    rows = [(n, s) for _, n, s in full]
     running = [n for n, s in rows if s.startswith("Up")]
     bad = [n for n, s in rows if "unhealthy" in s or s.startswith(("Restarting", "Dead"))
            or re.match(r"Exited \((?!0\))", s)]
     mem = []
-    for line in run("docker", "stats", "--no-stream", "--format", "{{.Name}}|{{.MemUsage}}",
-                    timeout=20).splitlines():
-        name, _, u = line.partition("|")
-        used, _, lim = u.partition(" / ")
-        mem.append((name, to_bytes(used), to_bytes(lim)))
+    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    for cid, name, status in full:
+        if status.startswith("Up"):
+            try:
+                mem.append((name, *docker_mem(cid, total)))
+            except (OSError, ValueError):
+                pass                                     # stopped between the two reads
     mem.sort(key=lambda m: -m[1])
     return {"running": len(running), "total": len(set(running) | set(bad)), "names": running,
             "bad": bad, "mem": mem, "mem_total": sum(m[1] for m in mem)}
@@ -434,6 +451,10 @@ def backup_age():
     return time.time() - os.path.getmtime(EXPORT_MARK)
 
 
+def system_age():
+    return time.time() - os.path.getmtime(SYSTEM_TAR)
+
+
 def npu():
     loaded = os.path.isdir("/sys/module/vipcore")
     res = {"loaded": loaded, "n": 0, "tags": 0, "top": None, "last": None}
@@ -474,7 +495,7 @@ TASKS = [("docker", 30, docker, None), ("svc", 5, services, None), ("failed", 15
          ("fw", 60, firewall, None), ("sshmode", 120, ssh_mode, None),
          ("sshfail", 120, ssh_failed, None), ("adg", 60, adguard, None),
          ("funnel", 60, funnel, None), ("health", 300, nvme_health, None),
-         ("bkp", 300, backup_age, None), ("npu", 60, npu, None),
+         ("bkp", 300, backup_age, None), ("sysbkp", 300, system_age, None), ("npu", 60, npu, None),
          ("lab", 300, lab_stats, None)]
 DATA = {k: default for k, _, _, default in TASKS}
 READY = threading.Event()
@@ -609,6 +630,8 @@ def find_issues(x):
         out.append("NVMe health FAIL")
     if x["bkp"] is not None and x["bkp"] > BACKUP_WARN_H * 3600:
         out.append("Backup is old")
+    if x["sysbkp"] is not None and x["sysbkp"] > SYSTEM_WARN_D * 86400:
+        out.append("System backup is old")
     if x["funnel"] is False:
         out.append("Public link OFF")
     return out
@@ -809,6 +832,7 @@ def page_cloud(c):
     x = c.x
     svc = x["svc"] or {}
     nc, h, b, fn = svc.get("Nextcloud"), x["health"], x["bkp"], x["funnel"]
+    w = x["sysbkp"]
     hv = None
     if h:
         hv = ("OK" if h["ok"] else "FAIL") + (f" {h['temp']:.0f}°C" if h.get("temp") else "")
@@ -816,7 +840,8 @@ def page_cloud(c):
         ("PUBLIC LINK", None if fn is None else ("ON" if fn else "OFF"), bool(fn)),
         ("NEXTCLOUD", None if nc is None else ("UP" if nc else "DOWN"), bool(nc)),
         ("NVMe HEALTH", hv, bool(h and h["ok"])),
-        ("LAST BACKUP", None if b is None else ago(b), b is not None and b < BACKUP_WARN_H * 3600),
+        ("BACKUP", None if b is None else f"{ago(b)[:-4]} SYS {ago(w)[:-4] if w is not None else '-'}",
+         b is not None and b < BACKUP_WARN_H * 3600 and w is not None and w < SYSTEM_WARN_D * 86400),
     ])
 
 
